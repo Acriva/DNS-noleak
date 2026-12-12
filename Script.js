@@ -36,18 +36,50 @@ function staticGroupMatcher(byName, acceptedNodes) {
   return matches;
 }
 
-function applyRouting(input, directName, oldDirectName, isReject) {
+// 即便只有一个分支可拒绝或重新匹配，也不能在它前面新增直连规则。
+function protectMatch(target, byName, config) {
+  const protectedNames = new Set(["REJECT", "REJECT-DROP", "PASS-RULE"]);
+  if (!byName.has("GLOBAL")) protectedNames.add("GLOBAL"); // 内置 GLOBAL 包含 REJECT
+  const isSpecial = p => /^(reject(?:-drop)?|rematch|dns)$/i.test(p.type);
+  const special = config.proxies.filter(isSpecial);
+  for (const p of special) protectedNames.add(p.name);
+  // 只能检查脚本执行时已知的 payload，远程下载的节点尚不可见。
+  const guardedProviders = new Set();
+  for (const [name, p] of Object.entries(config["proxy-providers"] || {})) {
+    if (Array.isArray(p.payload) && p.payload.some(isSpecial)) guardedProviders.add(name);
+  }
+  const pending = [target];
+  const seen = new Set();
+  while (pending.length) {
+    const name = pending.pop();
+    if (protectedNames.has(name)) return true;
+    const g = byName.get(name);
+    if (!g || seen.has(name)) continue;
+    seen.add(name);
+    if (special.length && (g["include-all"] || g["include-all-proxies"])) return true;
+    if (guardedProviders.size && (g["include-all"] || g["include-all-providers"] ||
+        (g.use || []).some(key => guardedProviders.has(key)))) return true;
+    if (g["empty-fallback"]) pending.push(g["empty-fallback"]);
+    for (const member of g.proxies || []) pending.push(member);
+  }
+  return false;
+}
+
+function applyRouting(config, directName, oldDirectName, byName) {
+  const input = config.rules || [];
   const rules = input.slice();
   let end = input.length;
   let hasPrivate = false;
   let hasChina = false;
+  const relevant = /^\s*(?:MATCH|GEOIP|GEOSITE)\s*,/i;
   for (let i = 0; i < input.length; i++) {
+    if (!relevant.test(input[i])) continue;
     const fields = input[i].split(",").map(s => s.trim());
     const type = fields[0].toUpperCase();
     if (type === "MATCH") {
-      // 白名单订阅只放行已有规则明确允许的流量。
-      if (isReject(fields[1])) return rules;
-      if (fields[1] === "PASS" || fields[1] === "PASS-RULE") continue;
+      if (fields[1] === "PASS") continue;
+      // 组内 PASS 或不支持 UDP 的节点会让内核继续检查后面的规则。
+      if (i !== input.length - 1 || protectMatch(fields[1], byName, config)) return rules;
       end = i;
       break;
     }
@@ -69,7 +101,8 @@ function applyRouting(input, directName, oldDirectName, isReject) {
   const fallback = [];
   if (!hasPrivate) fallback.push("GEOSITE,private,DIRECT");
   if (!hasChina) fallback.push("GEOSITE,cn," + directName);
-  return rules.slice(0, end).concat(fallback, rules.slice(end));
+  rules.splice(end, 0, ...fallback);
+  return rules;
 }
 
 function dnsPolicy(prior, providers) {
@@ -80,10 +113,26 @@ function dnsPolicy(prior, providers) {
     const m = /^https?:\/\/(?:[^/@?#]*@)?([^/:?#\[\]]+)(?::\d+)?(?:[/?#]|$)/i.exec(p.url);
     if (m && !/^[\d.]+$/.test(m[1])) policy[m[1].toLowerCase().replace(/\.$/, "")] = [bootstrap];
   }
-  // 节点集合的下载域名优先，其次是订阅的内网、VPN 等例外，最后是国内默认项。
+  // Mihomo 会拆开逗号组合。`+.域名` 还会写入根域，冲突时仅保留它的子域。
+  const hosts = new Set(Object.keys(policy));
   for (const key of Object.keys(prior || {})) {
-    const lower = key.toLowerCase();
-    if (!(lower in policy) && lower !== "geosite:cn") policy[key] = prior[key];
+    if (/^geosite:/i.test(key)) {
+      const sites = key.slice(8).split(",").map(s => s.trim()).filter(s => s.toLowerCase() !== "cn");
+      const name = "geosite:" + sites.join(",");
+      // geosite 按顺序匹配，同一项只保留首先命中的上游。
+      if (sites.length && !(name in policy)) policy[name] = prior[key];
+    } else if (/^rule-set:/i.test(key)) {
+      policy[key] = prior[key];
+    } else {
+      const domains = [];
+      for (const part of key.split(",")) {
+        const domain = part.trim();
+        const lower = domain.toLowerCase();
+        if (!domain || hosts.has(lower)) continue;
+        domains.push(lower.startsWith("+.") && hosts.has(lower.slice(2)) ? domain.slice(1) : domain);
+      }
+      if (domains.length) policy[domains.join(",")] = prior[key];
+    }
   }
   policy["geosite:cn"] = [bootstrap];
   return policy;
@@ -129,21 +178,23 @@ function main(config) {
   config.proxies = sourceNodes.concat([direct]);
   // include-all 会把新增的直连也纳入自动选择；仅排除这个生成的名字。
   const exclusion = "^" + directName + "$";
+  const oldExclusion = oldDirect && oldDirect.name !== directName ? "^" + oldDirect.name + "$" : null;
   config["proxy-groups"] = sourceGroups.map(g => {
     if (!g["include-all"] && !g["include-all-proxies"]) return g;
-    const filters = g["exclude-filter"] ? g["exclude-filter"].split("`") : [];
-    if (filters.includes(exclusion)) return g;
-    return Object.assign({}, g, { "exclude-filter": filters.concat(exclusion).join("`") });
+    const filters = g["exclude-filter"] ? g["exclude-filter"].split("`").filter(s => s !== oldExclusion) : [];
+    if (!filters.includes(exclusion)) filters.push(exclusion);
+    return Object.assign({}, g, { "exclude-filter": filters.join("`") });
   }).concat([dnsGroup]);
 
-  const rejects = new Set(["REJECT", "REJECT-DROP"]);
-  sourceNodes.filter(p => /^reject(?:-drop)?$/i.test(p.type)).forEach(p => rejects.add(p.name));
-  config.rules = applyRouting(config.rules || [], directName, oldDirect && oldDirect.name, staticGroupMatcher(byName, rejects));
+  byName.set(alias, dnsGroup);
+  config.rules = applyRouting(config, directName, oldDirect && oldDirect.name, byName);
   // 纯直连订阅沿用国内 DoH。有 provider 就等待远端节点，空组期间拒绝代理 DNS。
   const upstream = hasRemote ? publicDoh.map(url => url + "#" + alias) : [bootstrap];
   config.ipv6 = true;
   config.dns = Object.assign({ listen: "127.0.0.1:1053" }, priorDNS, {
     enable: true, ipv6: true, "enhanced-mode": "fake-ip", "respect-rules": false,
+    "fake-ip-range": priorDNS["fake-ip-range"] || "198.18.0.1/16",
+    "fake-ip-range6": priorDNS["fake-ip-range6"] || "2001:2::0/64",
     "default-nameserver": [bootstrap], "proxy-server-nameserver": [bootstrap],
     nameserver: upstream, "direct-nameserver": upstream.slice(), "direct-nameserver-follow-policy": true,
     "nameserver-policy": dnsPolicy(priorDNS["nameserver-policy"], providers), fallback: []
@@ -151,7 +202,7 @@ function main(config) {
   const tun = config.tun || {};
   config.tun = Object.assign({}, tun, {
     "auto-route": true, "strict-route": true,
-    "dns-hijack": Array.from(new Set((tun["dns-hijack"] || []).concat(["any:53", "tcp://any:53"])))
+    "dns-hijack": Array.from(new Set([].concat(tun["dns-hijack"] || [], "any:53", "tcp://any:53")))
   });
   return config;
 }
